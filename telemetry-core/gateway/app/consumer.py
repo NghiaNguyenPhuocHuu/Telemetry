@@ -88,8 +88,10 @@ class StreamConsumer:
                     batch_records = []
                     entry_ids_to_ack = []
                     
-                    for entries in result:
-                        for entry_id, mapping in entries:
+                    # Correctly unpack stream name and messages tuple list
+                    for stream_name, messages in result:
+                        logger.debug("Processing stream: %s", stream_name)
+                        for entry_id, mapping in messages:
                             raw_bytes = mapping.get(b"data") or mapping.get(b"payload") or mapping.get("data")
                             
                             if raw_bytes:
@@ -119,7 +121,7 @@ class StreamConsumer:
             except Exception:
                 logger.exception("Error while reading from stream")
                 await asyncio.sleep(1)
-
+                
     def _parse_to_dict(self, data: bytes, entry_id) -> Optional[Dict[str, Any]]:
         """Decode Protobuf entirely in memory and return a mapped dictionary."""
         if not telemetry_pb2:

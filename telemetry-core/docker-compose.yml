@@ -1,7 +1,6 @@
 # The Engine Room: This docker-compose file sets up the core services required for the telemetry system, 
 # including an in-memory stream buffer (Redis) and a time-series/relational database (TimescaleDB). 
 # It defines the necessary configurations, ports, volumes, and health checks for each service to ensure they run smoothly in a containerized environment.
-version: "3.8"
 
 services:
   # In-Memory Stream Buffer

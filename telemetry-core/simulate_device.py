@@ -8,7 +8,7 @@ import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "gateway")))
 
 try:
-    from app.pb import telemetry_pb2
+    from gateway.app.pb import telemetry_pb2
 except ImportError:
     print("Error: telemetry_pb2 not found. Make sure you ran the protoc compilation step!")
     sys.exit(1)
