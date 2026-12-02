@@ -3,6 +3,8 @@ syntax = "proto3";
 
 package telemetry;
 
+option go_package = "telemetrycore/internal/pb";
+
 message Vector3 {
   float x = 1;
   float y = 2;
