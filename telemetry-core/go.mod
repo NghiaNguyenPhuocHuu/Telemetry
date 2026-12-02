@@ -3,6 +3,7 @@ module telemetrycore
 go 1.25.0
 
 require (
+	github.com/coder/websocket v1.8.15
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/joho/godotenv v1.5.1
 	google.golang.org/protobuf v1.36.12
