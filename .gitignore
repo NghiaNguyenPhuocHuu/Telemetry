@@ -1,0 +1,11 @@
+# Python (legacy, removed after Go cutover)
+.venv/
+__pycache__/
+*.pyc
+
+# Secrets
+.env
+
+# Go build output
+/telemetry-core/bin/
+/telemetry-core/gateway-bin
