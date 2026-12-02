@@ -1,0 +1,5 @@
+.env
+gateway/
+tests/
+**/__pycache__
+*.py
