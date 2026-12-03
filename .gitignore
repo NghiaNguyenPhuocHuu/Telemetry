@@ -1,11 +1,9 @@
-# Python (legacy, removed after Go cutover)
+# Old Python virtualenv (safe to delete from disk)
 .venv/
 __pycache__/
-*.pyc
 
 # Secrets
 .env
 
 # Go build output
 /telemetry-core/bin/
-/telemetry-core/gateway-bin
