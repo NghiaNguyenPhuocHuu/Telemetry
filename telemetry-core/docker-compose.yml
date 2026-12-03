@@ -45,6 +45,29 @@ services:
     networks:
       - telemetry_net
 
+  # Go ingestion gateway + stream consumer
+  gateway:
+    build: .
+    container_name: telemetry_gateway
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      POSTGRES_HOST: timescale
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: telemetry
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescale:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - telemetry_net
+
 volumes:
   redis_data:
     driver: local

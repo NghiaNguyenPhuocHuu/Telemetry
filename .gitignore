@@ -1,0 +1,9 @@
+# Old Python virtualenv (safe to delete from disk)
+.venv/
+__pycache__/
+
+# Secrets
+.env
+
+# Go build output
+/telemetry-core/bin/
