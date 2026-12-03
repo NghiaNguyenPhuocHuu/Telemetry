@@ -28,7 +28,7 @@ SELECT create_hypertable(
     'telemetry_readings',
     'timestamp',
     if_not_exists => TRUE,
-    chunk_time_interval => '1 day'::interval
+    chunk_time_interval => 86400000  -- 1 day in ms; BIGINT time columns need an integer interval
 );
 
 -- Create indexes for common query patterns
@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS alerts (
     alert_type TEXT NOT NULL,                     -- e.g., 'temperature_high', 'voltage_low'
     severity TEXT DEFAULT 'warning',              -- 'info', 'warning', 'critical'
     message TEXT,
-    affected_reading_id BIGINT REFERENCES telemetry_readings(id) ON DELETE SET NULL,
+    affected_reading_id BIGINT,                   -- no FK: hypertable PK is (id, timestamp), id alone isn't unique
     timestamp TIMESTAMP DEFAULT NOW(),
     resolved_at TIMESTAMP
 );
