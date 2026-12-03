@@ -22,7 +22,7 @@ To lower the barrier to entry and highlight technical execution, the application
 |
 v
 +------------------------+        +------------------------------+        +-----------------------+
-|  Edge Devices / Sims   | -----> |  FastAPI Ingestion Gateway   | -----> |  Redis Streams (RAM)  |
+|  Edge Devices / Sims   | -----> |    Go Ingestion Gateway      | -----> |  Redis Streams (RAM)  |
 |  (Protobuf / HTTP)     |        |  (Async / 202 Accepted)      |        |  (Bounded Ring Buffer)|
 +------------------------+        +------------------------------+        +-----------------------+
 |
@@ -73,22 +73,22 @@ v
 ## 5. Backend & Data Pipeline Architecture
 
 ### A. Tech Stack
-* **Ingestion Gateway:** FastAPI (Python, async/await) optimized for high concurrency.
+* **Ingestion Gateway:** Go (`net/http`, goroutines) — a single binary running the HTTP ingest endpoint, the stream consumer and the WebSocket hub.
 * **Serialization Protocol:** Protocol Buffers (`telemetry.proto`) for minimal payload size and maximum parsing speed.
 * **In-Memory Buffer:** Redis Streams (`XREADGROUP`) ensuring zero-data-loss consumer group processing and decoupled writes.
-* **Persistence Layer:** TimescaleDB (PostgreSQL extension) utilizing hypertable partitioning for time-series metrics, paired with `asyncpg` for high-performance bulk inserts (`executemany`).
+* **Persistence Layer:** TimescaleDB (PostgreSQL extension) utilizing hypertable partitioning for time-series metrics, paired with `pgx` for high-performance bulk inserts (`COPY`).
 
 ---
 
 ## 6. Phased Development Roadmap
 
-* **Phase 1: Core Ingestion & Storage Pipeline (Current)**
+* **Phase 1: Core Ingestion & Storage Pipeline (Done)**
   * [x] Protobuf data contract definition (`telemetry.proto`)
-  * [x] FastAPI async ingestion endpoint (`POST /api/v1/telemetry`)
-  * [x] Redis stream integration & consumer group worker logic (`StreamConsumer`)
-  * [x] TimescaleDB/Postgres bulk insert client (`PostgresClient`)
-* **Phase 2: WebSocket & Real-Time Broadcasting Layer**
-  * [ ] Build WebSocket hub to relay buffered stream metrics directly to connected clients.
+  * [x] Go ingestion endpoint (`POST /api/v1/telemetry`), rewritten from FastAPI
+  * [x] Redis stream integration & consumer group worker logic (`internal/consumer`)
+  * [x] TimescaleDB/Postgres bulk insert client (`internal/store`)
+* **Phase 2: WebSocket & Real-Time Broadcasting Layer (Current)**
+  * [x] Build WebSocket hub to relay buffered stream metrics directly to connected clients.
   * [ ] Implement basic anomaly detection worker rules (e.g., thermal threshold alerts).
 * **Phase 3: Frontend Showcase & Landing Page**
   * [ ] Set up React + Vite project structure with Tailwind CSS and Framer Motion.

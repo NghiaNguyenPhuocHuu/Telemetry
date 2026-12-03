@@ -1,6 +1,6 @@
 # 🚀 TelemetryCore — IoT Telemetry Ingestion & Visualization Platform
 
-TelemetryCore is a high-performance, real-time telemetry ingestion and visualization platform designed to stream, process, and display high-frequency data from edge devices and robotics fleets with minimal latency. Built on a microservices architecture, it utilizes Protocol Buffers over high-speed transport streams to deliver compressed binary sensor data into a FastAPI ingestion gateway. Data is instantly buffered through Redis Streams for real-time anomaly detection and low-latency WebSocket broadcasting, while persistent time-series metrics are saved to TimescaleDB for historical analytics. The platform features an interactive 3D dashboard built with React and Three.js, giving developers and operators real-time spatial heatmaps and device telemetry insights in an enterprise-ready, containerized environment.
+TelemetryCore is a high-performance, real-time telemetry ingestion and visualization platform designed to stream, process, and display high-frequency data from edge devices and robotics fleets with minimal latency. Edge devices send compact Protocol Buffers payloads over HTTP to a Go ingestion gateway. Data is buffered through Redis Streams, persisted to TimescaleDB for historical analytics, and broadcast live over WebSocket. The planned frontend is an interactive 3D dashboard built with React and Three.js, giving operators real-time spatial heatmaps and device telemetry insights in a containerized environment.
 
 ## 🏗️ Architecture Overview
 
@@ -9,12 +9,11 @@ TelemetryCore is a high-performance, real-time telemetry ingestion and visualiza
         ╰──╮
            │ Protobuf/HTTP
            │
-      🔥 FastAPI Gateway
+      🔥 Go Gateway (cmd/gateway)
       ┌────────────────────────────────┐
       │  POST /api/v1/telemetry        │
-      │  • Accepts binary data         │
-      │  • Zero buffering              │
-      │  • Stream to Redis immediately │
+      │  • Validates protobuf (400)    │
+      │  • XADD to Redis, 202 Accepted │
       └────────────────────────────────┘
            │
            │ Raw bytes
@@ -23,79 +22,88 @@ TelemetryCore is a high-performance, real-time telemetry ingestion and visualiza
       ┌────────────────────────────────┐
       │  Bounded Buffer (max 100K)     │
       │  • Decoupling layer            │
-      │  • Disk-backed persistence     │
-      │  • XREAD blocking reads        │
+      │  • Disk-backed (AOF)           │
+      │  • Consumer group              │
       └────────────────────────────────┘
            │
-           │ XREAD
+           │ XREADGROUP (batches of 1000)
            ↓
-      ⚙️ Stream Consumer
+      ⚙️ Stream Consumer (same binary)
       ┌────────────────────────────────┐
-      │  Background Task (app/main.py) │
-      │  • Polls Redis Stream          │
       │  • Decodes Protobuf            │
-      │  • Per-stream offset tracking  │
-      │  • Error resilience + retry    │
+      │  • Bulk COPY into Postgres     │
+      │  • Broadcasts to WebSocket     │
+      │  • XACK only after insert      │
+      │  • Replays unacked on failure  │
       └────────────────────────────────┘
-           │
-           │ INSERT
-           ↓
-      🗄️ PostgreSQL/TimescaleDB
-      ┌────────────────────────────────┐
-      │  • telemetry_readings (hyper)  │
-      │  • alerts (anomalies)          │
-      │  • devices (metadata)          │
-      │  • 1-day time partitioning     │
-      └────────────────────────────────┘
+           │                    │
+           │ COPY               │ JSON
+           ↓                    ↓
+      🗄️ TimescaleDB       📡 GET /ws/telemetry
+      ┌──────────────────────────────┐
+      │  • telemetry_readings (hyper)│
+      │  • alerts (anomalies)        │
+      │  • devices (metadata)        │
+      │  • 1-day chunks              │
+      └──────────────────────────────┘
 ```
 
 ### 📦 Components
 
-#### 1. **🔥 Gateway** (`gateway/app/main.py`)
-- FastAPI async HTTP service
-- Ingestion endpoint: `POST /api/v1/telemetry`
-- Accepts binary Protobuf or raw bytes
-- Pushes to Redis Stream immediately (no buffering in memory)
-- Response: `{"status": "ok", "parsed": true/false}`
+All Go code lives in `telemetry-core/`.
+
+#### 1. **🔥 Gateway** (`cmd/gateway`)
+- One binary: HTTP server plus the stream consumer
+- `POST /api/v1/telemetry`: body is a binary `MetricReading`, at most 1 MiB
+  - `202 {"status":"accepted","parsed":true,"device_id":"..."}`
+  - `400` when the body is empty, isn't valid protobuf, or has no `device_id`
+- `GET /ws/telemetry`: live JSON feed of every stored reading
+- `GET /healthz`: pings Redis and Postgres (`200` or `503`)
+- Exits on startup if Redis or Postgres can't be reached
+- Shuts down cleanly on SIGINT/SIGTERM and finishes the batch in progress
 
 #### 2. **📪 Redis Stream** (via docker-compose)
-- Bounded buffer (max 100K entries)
-- XADD with maxlen=100K to prevent memory overflow
-- Persists to disk (if configured in docker-compose)
-- Acts as a decoupling point between ingestion and processing
+- Bounded buffer: `XADD MAXLEN 100000`
+- Persists to disk (append-only file)
+- Decouples ingestion from processing
 
-#### 3. **⚙️ Consumer** (`gateway/app/consumer.py`)
-- Background task (runs in FastAPI lifespan)
-- Polls Redis Stream with `XREAD` blocking reads (1s interval)
-- Decodes Protobuf (future: full implementation)
-- Writes decoded telemetry to TimescaleDB
-- Per-stream offset tracking for multi-stream support
+#### 3. **⚙️ Consumer** (`internal/consumer`)
+- Consumer group `telemetry_consumers`, consumer `worker_1`
+- Reads batches of up to 1000 with a 1 s block
+- For each batch: decode → one `COPY` into Postgres → WebSocket broadcast → `XACK`
+- If an insert fails, the batch stays unacked and is re-read once the database is back, so nothing is lost
+- Entries that can't be decoded are acked and dropped, with a warning in the log
 
-#### 4. **🗄️ Database** (`db/schema.sql`)
-- **TimescaleDB** (PostgreSQL extension)
-- `telemetry_readings` hypertable: time-series partitioned on timestamp
+#### 4. **📡 WebSocket Hub** (`internal/hub`)
+- Each message is one reading as JSON: `device_id, timestamp, temperature, voltage, acceleration{x,y,z}, gyro{x,y,z}, metadata{}`. A missing vector is sent as `{}`.
+- Never blocks the consumer: a client more than 256 messages behind is disconnected
+- Browsers must be on the same origin as the gateway
+
+#### 5. **🗄️ Database** (`db/schema.sql`)
+- **TimescaleDB** (PostgreSQL extension), applied automatically the first time the container starts
+- `telemetry_readings` hypertable, partitioned on `timestamp` (epoch ms) in 1-day chunks
 - `alerts` table: anomaly detection results
 - `devices` table: device metadata
-- Indexes: device_id + timestamp for fast queries
+- Indexes on `device_id` + `timestamp` for fast queries
 
 ### ⚙️ Configuration
 
-Settings are centralized in `gateway/app/config.py` using Pydantic:
+Settings are read by `internal/config` from environment variables, plus `telemetry-core/.env` if present (real env vars win). Copy `.env.example` to `.env` to start.
 
 **📪 Redis:**
 - `REDIS_HOST`, `REDIS_PORT` (default: localhost:6379)
-- `REDIS_STREAM_KEY` (default: "telemetry:stream")
-- `REDIS_MAX_STREAM_LEN` (default: 100,000)
+- Stream key `telemetry:stream`, max length 100,000
 
 **🗄️ Postgres/TimescaleDB:**
 - `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`
 - `POSTGRES_DSN` (full connection string, takes precedence)
 
-Set via environment variables or `.env` file.
+**🔥 Gateway:**
+- `HTTP_ADDR` (default `:8000`)
 
 ### 📋 Protocol Buffer
 
-**Message:** `MetricReading` (proto/telemetry.proto)
+**Message:** `MetricReading` (`proto/telemetry.proto`, Go code in `internal/pb`)
 ```protobuf
 message MetricReading {
   string device_id = 1;
@@ -114,82 +122,69 @@ message Vector3 {
 }
 ```
 
+After editing the proto, regenerate with `go generate ./internal/pb` (needs `protoc` and `protoc-gen-go`).
+
 ---
 
 ## 🛠️ Development Setup
 
 ### ✅ Prerequisites
-- Python 3.10+
-- Docker & Docker Compose
-- Redis (or via docker-compose)
-- PostgreSQL/TimescaleDB (or via docker-compose)
+- Docker Desktop (or another Docker engine with Compose)
+- Go 1.24+, for running tests and the simulator outside Docker
+- Optional: `brew install protobuf` and `go install google.golang.org/protobuf/cmd/protoc-gen-go@latest`, to regenerate protobuf code
 
-### 📦 Install Dependencies
-
-```bash
-# Activate virtual environment
-source .venv/bin/activate
-
-# Install gateway requirements
-pip install -r telemetry-core/gateway/requirements.txt
-```
-
-### 🗄️ Database Setup
+### 🚀 Run Everything
 
 ```bash
-# Start infrastructure (Redis + PostgreSQL)
 cd telemetry-core
-docker-compose up -d
-
-# Initialize schema
-psql -h localhost -U postgres -d telemetry -f db/schema.sql
+cp .env.example .env        # then set POSTGRES_PASSWORD
+docker compose up -d --build
+curl localhost:8000/healthz # {"status":"ok"}
 ```
 
-### 🚀 Run the Gateway
+This starts Redis, TimescaleDB (the schema is applied on first start) and the gateway on port 8000.
+
+To run the gateway outside Docker against the compose services:
 
 ```bash
-cd telemetry-core/gateway
-
-# Start the ingestion server (port 8000)
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+cd telemetry-core
+docker compose up -d redis timescale
+go run ./cmd/gateway
 ```
 
-The app logs consumer progress and telemetry ingestion in real-time.
+> Changed `db/schema.sql`? Init scripts only run on an empty volume. Run `docker compose down -v` to wipe the data and re-apply it.
 
 ---
 
 ## ✅ Testing
 
-### 📤 Send a Test Telemetry Reading
+```bash
+cd telemetry-core
+go test ./...                              # unit tests, no services needed
+go test -tags integration ./tests/         # end-to-end, needs `docker compose up`
+```
 
-```python
-import requests
-from app.pb import telemetry_pb2
+### 📤 Send Simulated Telemetry
 
-# Create a Protobuf message
-msg = telemetry_pb2.MetricReading(
-    device_id="device_001",
-    timestamp=1691234567000,  # milliseconds
-    temperature=23.5,
-    voltage=12.0,
-)
+```bash
+go run ./cmd/simulator                     # one reading per second
+go run ./cmd/simulator -device pi-02 -every 100ms
+```
 
-# Send to gateway
-response = requests.post(
-    "http://localhost:8000/api/v1/telemetry",
-    data=msg.SerializeToString(),
-)
-print(response.json())  # {"status": "ok", "parsed": true}
+### 📡 Watch the Live Feed
+
+```bash
+websocat ws://localhost:8000/ws/telemetry  # brew install websocat
 ```
 
 ### 📊 Query Telemetry from Database
 
 ```bash
-psql -h localhost -U postgres -d telemetry
+docker compose exec timescale psql -U postgres -d telemetry
 
-SELECT device_id, timestamp, temperature, voltage 
-FROM telemetry_readings 
-WHERE device_id = 'device_001'
+SELECT device_id, timestamp, temperature, voltage
+FROM telemetry_readings
+WHERE device_id = 'pi-edge-sensor-01'
 ORDER BY timestamp DESC
 LIMIT 10;
 ```
@@ -199,40 +194,44 @@ LIMIT 10;
 ## 📈 Project Status
 
 - ✅ Protobuf schema (MetricReading)
-- ✅ FastAPI gateway with binary ingestion
-- ✅ Redis Stream buffering
-- ✅ Stream consumer with background task
-- ✅ PostgreSQL/TimescaleDB schema & client
-- 🚧 Full Protobuf decoding in consumer
+- ✅ Go gateway with binary ingestion and validation
+- ✅ Redis Stream buffering with consumer group
+- ✅ Consumer: protobuf decode, bulk insert, replay after failure
+- ✅ TimescaleDB schema (hypertable)
+- ✅ WebSocket live broadcast
 - 🚧 Anomaly detection pipeline
-- 🚧 React frontend with WebSocket subscriptions
+- 🚧 Read API for dashboard history
+- 🚧 React frontend
 - 🚧 Visualization (Three.js 3D)
 
 ---
 
 ## 🎯 Next Steps
 
-1. **🔗 Consumer DB Integration**: Wire PostgresClient into consumer for persistent writes
-2. **🚨 Anomaly Detection**: Implement rules engine for temperature/voltage/acceleration thresholds
-3. **🧪 Integration Tests**: End-to-end tests with Pytest + test data
-4. **🎨 Frontend**: React + WebSocket consumer for real-time dashboards
-5. **⚡ Load Testing**: Locust for simulating thousands of devices
+1. **🚨 Anomaly Detection**: threshold rules in the consumer batch, written to `alerts` and broadcast as `{"type":"alert"}`
+2. **📖 Read API**: `GET /api/v1/devices/{id}/readings` and `GET /api/v1/devices` for dashboard history and the fleet sidebar
+3. **📡 WebSocket polish**: per-device subscriptions, heartbeat, allowed origins for the frontend dev server
+4. **📊 Stats**: message count, active devices and latency for the landing-page ticker
+5. **🤖 CI**: `go vet`, `go test` and the integration test on every push
+6. **🎨 Frontend**: React + Vite dashboard, then the R3F digital twin
+7. **⚡ Scale-out** (only when needed): separate ingest and consumer processes, multiple workers with `XAUTOCLAIM`, Redis Pub/Sub for WebSocket fan-out
 
 ---
 
 ## ⚡ Memory & Performance Notes
 
-- **💾 Zero buffering in app memory**: Telemetry flows directly Redis → DB
+- **💾 No in-app buffering**: requests go straight to Redis; the consumer streams batches to the DB
 - **📪 Redis bounded**: 100K max entries prevents runaway memory growth
 - **📊 Hypertable partitioning**: 1-day chunks for efficient time-series queries
-- **🔌 Connection pooling**: 5-20 Postgres connections (asyncpg)
-- **⚙️ Async I/O**: Non-blocking Redis/DB operations
+- **🔌 Connection pooling**: 5–20 Postgres connections (pgxpool)
+- **🚚 Bulk writes**: one `COPY` per batch of up to 1000 readings
+- **📐 Precision**: proto `float` is 32-bit, so 23.3 is stored as 23.2999992…
 
 ---
 
 ## 📚 References
 
 - 🗄️ [TimescaleDB Docs](https://docs.timescale.com/)
-- 🔥 [FastAPI](https://fastapi.tiangolo.com/)
-- 📦 [Protocol Buffers](https://developers.google.com/protocol-buffers)
+- 🐹 [pgx](https://github.com/jackc/pgx) · [go-redis](https://github.com/redis/go-redis) · [coder/websocket](https://github.com/coder/websocket)
+- 📦 [Protocol Buffers](https://protobuf.dev/)
 - 📪 [Redis Streams](https://redis.io/docs/data-types/streams/)
